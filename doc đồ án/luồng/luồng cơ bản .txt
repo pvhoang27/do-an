@@ -1,0 +1,97 @@
+request 
+┌─────────────┐
+│ FRONTEND    │ POST /api/cases + JWT Token
+└──────┬──────┘
+       │
+       ▼
+┌─────────────────────────────────────────┐
+│ API GATEWAY (Port 8080)                 │
+│ - Route: /api/cases/** → case-service   │
+│ - Forward JWT trong header              │
+└──────┬──────────────────────────────────┘
+       │
+       ▼
+┌─────────────────────────────────────────┐
+│ CASE SERVICE (Port 8086)                │
+│                                         │
+│  1. JwtAuthenticationFilter             │
+│     - Đọc JWT từ header                 │
+│     - Verify token bằng JwtUtil         │
+│     - Extract userId, userRole          │
+│     - Set vào request.setAttribute()    │
+│     └─────┬─────────────────────────────┘
+│           ▼
+│  2. CaseController                      │
+│     - getCurrentUserId(request)         │
+│     - getCurrentUserRole(request)       │
+│     - requireLawyerRole(role)           │
+│     - Validate request body             │
+│     └─────┬─────────────────────────────┘
+│           ▼
+│  3. CaseService                         │
+│     - Business logic                    │
+│     - Validation rules                  │
+│     - Gọi UserClient (Feign)            │
+│     - Gọi FileClient (gRPC)             │
+│     └─────┬─────────────────────────────┘
+│           ▼
+│  4. CaseRepository                      │
+│     - JPA query methods                 │
+│     - Custom @Query                     │
+│     └─────┬─────────────────────────────┘
+│           ▼
+│  5. Entity (Case, CaseDocument, etc)    │
+│     - JPA Entity mapping                │
+│     └─────┬─────────────────────────────┘
+└───────────┼─────────────────────────────┘
+            ▼
+┌─────────────────────────┐
+│ MySQL Database          │
+│ - case_db               │
+│ - Lưu Entity vào table  │
+└─────────────────────────┘
+
+response : 
+
+┌─────────────────────────┐
+│ MySQL Database          │
+│ - Trả về Case entity    │
+└──────┬──────────────────┘
+       ▼
+┌─────────────────────────────────────────┐
+│ CASE SERVICE                            │
+│                                         │
+│  1. Entity → DTO Mapping                │
+│     - mapToResponse(Case)               │
+│     - mapToResponseWithNames()          │
+│     └─────┬─────────────────────────────┘
+│           ▼
+│  2. CaseService                         │
+│     - Enrichment data (gọi UserClient)  │
+│     - Map<userId, userName>             │
+│     - Build CaseResponse DTO            │
+│     - Kafka sync (async, không block)   │
+│     └─────┬─────────────────────────────┘
+│           ▼
+│  3. CaseController                      │
+│     - Wrap vào ApiResponse<T>           │
+│     - Set code, message, result         │
+│     - Return ResponseEntity             │
+│     └─────┬─────────────────────────────┘
+│           ▼
+│  4. Spring MVC                          │
+│     - Serialize DTO → JSON              │
+│     - Set HTTP Status                   │
+│     - Return HTTP Response              │
+└──────┬──────────────────────────────────┘
+       ▼
+┌─────────────────────────────────────────┐
+│ API GATEWAY                             │
+│ - Forward response về client            │
+└──────┬──────────────────────────────────┘
+       ▼
+┌─────────────┐
+│ FRONTEND    │
+│ - Nhận JSON │
+│ - Display   │
+└─────────────┘

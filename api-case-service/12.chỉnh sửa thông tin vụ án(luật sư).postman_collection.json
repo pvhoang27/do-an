@@ -1,0 +1,18 @@
+{
+	"info": {
+		"_postman_id": "105c8fc7-6d2d-40c6-aa64-e05cadcc88c0",
+		"name": "12.chỉnh sửa thông tin vụ án(luật sư)",
+		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+		"_exporter_id": "39516604"
+	},
+	"item": [
+		{
+			"name": "New Request",
+			"request": {
+				"method": "GET",
+				"header": []
+			},
+			"response": []
+		}
+	]
+}

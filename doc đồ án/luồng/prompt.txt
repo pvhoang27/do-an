@@ -1,0 +1,511 @@
+tôi code case service , và đây là code mới của tôi 
+tôi đang ôn để mấy hôm nữa bảo vệ đồ án 
+đây là luồng cũ , tôi viết để ôn 
+================================================================================
+                    CÁC LUỒNG HOẠT ĐỘNG CỦA CASE-SERVICE
+================================================================================
+
+================================================================================
+1. LUỒNG TẠO VỤ ÁN MỚI
+================================================================================
+
+Frontend: POST /api/cases
+Body: { "title": "Vụ án A", "description": "...", "clientId": 10 }
+Headers: Authorization: Bearer xxx, X-User-Id: 5, X-User-Role: LAWYER
+
+    ↓
+API Gateway: Xác thực JWT, gắn headers X-User-Id, X-User-Role
+    ↓
+CaseController.createCase()
+    ├─ Kiểm tra role = LAWYER? ✓
+    ↓
+CaseService.createCase()
+    ├─ 1. Tạo entity Case (lawyerId=5, clientId=10, status=IN_PROGRESS)
+    ├─ 2. CaseRepository.save() → MySQL INSERT
+    ├─ 3. UserClient.getUsersByIds([5, 10]) → User-Service
+    │      └─ Trả về: {5: "Nguyễn Văn A", 10: "Trần Văn B"}
+    ├─ 4. Map Entity → CaseResponse DTO
+    ├─ 5. CaseProducer.sendCaseEvent() → Kafka topic "case-sync-topic"
+    │      └─ Search-Service nhận event → Lưu vào Elasticsearch
+    ↓
+Response: {
+  "code": 200,
+  "message": "Tạo vụ án mới thành công",
+  "result": {
+    "id": 1,
+    "title": "Vụ án A",
+    "lawyerName": "Nguyễn Văn A",
+    "clientName": "Trần Văn B"
+  }
+}
+
+
+================================================================================
+2. LUỒNG TÌM KIẾM VỤ ÁN (KHÔNG CÓ KEYWORD)
+================================================================================
+
+Frontend: GET /api/cases?page=0&size=10
+Headers: X-User-Id: 5, X-User-Role: LAWYER
+
+    ↓
+CaseController.getMyCases()
+    ↓
+CaseService.searchMyCases()
+    ├─ keyword rỗng → Query trực tiếp từ DB
+    ├─ 1. CaseRepository.searchCasesForLawyer(5, "", pageable) → MySQL
+    │      └─ SELECT * FROM cases WHERE lawyer_id = 5 LIMIT 10
+    ├─ 2. UserClient.getUsersByIds([...]) → User-Service
+    │      └─ Lấy tên lawyer/client
+    ├─ 3. Map Entity → CaseResponse
+    ↓
+Response: Page<CaseResponse> với 10 cases
+
+
+================================================================================
+3. LUỒNG TÌM KIẾM VỤ ÁN (CÓ KEYWORD)
+================================================================================
+
+Frontend: GET /api/cases?keyword=hợp đồng&page=0&size=10
+Headers: X-User-Id: 5, X-User-Role: LAWYER
+
+    ↓
+CaseService.searchMyCases()
+    ├─ 1. CaseRepository.findAllByLawyerId(5) → MySQL
+    │      └─ Lấy ALL cases của lawyer
+    ├─ 2. UserClient.getUsersByIds([...]) → User-Service
+    │      └─ Lấy chi tiết user (fullName, email, phone)
+    ├─ 3. Filter trong Java Stream:
+    │      ├─ case.title.contains("hợp đồng")? ✓
+    │      ├─ case.description.contains("hợp đồng")? ✓
+    │      ├─ lawyer.fullName.contains("hợp đồng")? ✗
+    │      └─ client.email.contains("hợp đồng")? ✗
+    ├─ 4. Sort theo createdAt DESC
+    ├─ 5. Phân trang thủ công (subList)
+    ↓
+Response: Page<CaseResponse> với kết quả filter
+
+
+================================================================================
+4. LUỒNG UPLOAD TÀI LIỆU
+================================================================================
+
+Frontend: POST /api/cases/1/documents
+Body: FormData với file (hop-dong.pdf)
+Headers: X-User-Id: 5, X-User-Role: LAWYER
+
+    ↓
+CaseController.uploadDocument()
+    ├─ Kiểm tra role = LAWYER? ✓
+    ↓
+CaseService.uploadCaseDocument()
+    ├─ 1. CaseRepository.findById(1) → MySQL
+    │      └─ Kiểm tra case tồn tại và lawyerId = 5? ✓
+    ├─ 2. FileClient.uploadFileDirectly() → File-Service (gRPC)
+    │      ├─ a. Gửi GenerateUploadUrlRequest:
+    │      │    {
+    │      │      fileName: "hop-dong.pdf",
+    │      │      contentType: "application/pdf",
+    │      │      fileSize: 1024000,
+    │      │      uploadedBy: "5",
+    │      │      businessType: "CASE_DOCUMENT",
+    │      │      businessId: "1"
+    │      │    }
+    │      ├─ b. File-Service:
+    │      │    ├─ Tạo fileId = UUID
+    │      │    ├─ Lưu metadata vào DB (status=PENDING)
+    │      │    ├─ MinIO.generatePresignedUrl() → Link upload
+    │      │    └─ Trả về: {fileId: "abc-123", presignedUrl: "http://minio/..."}
+    │      ├─ c. Case-Service upload file lên MinIO qua presigned URL
+    │      │    └─ HttpURLConnection PUT file bytes
+    │      ├─ d. Gửi ConfirmUploadRequest {fileId: "abc-123"}
+    │      │    └─ File-Service: Update status = COMPLETED
+    │      └─ Trả về fileId = "abc-123"
+    ├─ 3. Tạo CaseDocument entity:
+    │      {
+    │        caseId: 1,
+    │        fileName: "hop-dong.pdf",
+    │        filePath: "abc-123",
+    │        fileType: "application/pdf",
+    │        uploadedAt: now()
+    │      }
+    ├─ 4. CaseDocumentRepository.save() → MySQL INSERT
+    ↓
+Response: "Thành công. FileId: abc-123"
+
+
+================================================================================
+5. LUỒNG DOWNLOAD TÀI LIỆU
+================================================================================
+
+Frontend: GET /api/cases/1/documents/5/download
+Headers: X-User-Id: 5
+
+    ↓
+CaseController.getDownloadUrl()
+    ↓
+CaseService.getDownloadUrl()
+    ├─ 1. CaseRepository.findById(1) → MySQL
+    │      └─ Kiểm tra quyền: lawyerId=5 hoặc clientId=5? ✓
+    ├─ 2. CaseDocumentRepository.findById(5) → MySQL
+    │      └─ Lấy filePath = "abc-123"
+    ├─ 3. FileClient.getPresignedDownloadUrl("abc-123", "hop-dong.pdf")
+    │      ├─ Gửi gRPC GenerateDownloadUrlRequest
+    │      ├─ File-Service:
+    │      │    ├─ Kiểm tra file tồn tại trong DB
+    │      │    ├─ MinIO.generatePresignedUrl(GET) → Link download
+    │      │    └─ Trả về: {presignedUrl: "http://minio/...", expiredAt: ...}
+    │      └─ Trả về presigned URL
+    ↓
+Response: "http://minio:9000/legal-files/abc-123?X-Amz-..."
+
+Frontend: Redirect user đến URL này để download
+
+
+================================================================================
+6. LUỒNG XEM PREVIEW TÀI LIỆU
+================================================================================
+
+Frontend: GET /api/cases/1/documents/5/view
+Headers: X-User-Id: 5
+
+    ↓
+CaseController.getViewUrl()
+    ↓
+CaseService.getViewUrl()
+    ├─ 1. CaseRepository.findById(1) → MySQL
+    │      └─ Kiểm tra quyền: lawyerId=5 hoặc clientId=5? ✓
+    ├─ 2. CaseDocumentRepository.findById(5) → MySQL
+    │      └─ Lấy filePath = "abc-123"
+    ├─ 3. FileClient.getPresignedPreviewUrl("abc-123")
+    │      ├─ Gửi gRPC GeneratePreviewUrlRequest
+    │      ├─ File-Service:
+    │      │    ├─ MinIO.generatePresignedUrl(GET, inline=true)
+    │      │    └─ Trả về URL với header Content-Disposition: inline
+    │      └─ Trả về presigned URL
+    ↓
+Response: "http://minio:9000/legal-files/abc-123?response-content-disposition=inline&..."
+
+Frontend: Mở URL này trong <iframe> hoặc tab mới để xem
+
+
+================================================================================
+7. LUỒNG XÓA TÀI LIỆU
+================================================================================
+
+Frontend: DELETE /api/cases/1/documents/5
+Headers: X-User-Id: 5, X-User-Role: LAWYER
+
+    ↓
+CaseController.deleteDocument()
+    ├─ Kiểm tra role = LAWYER? ✓
+    ↓
+CaseService.deleteDocument()
+    ├─ 1. CaseRepository.findById(1) → MySQL
+    │      └─ Kiểm tra quyền: lawyerId=5 hoặc clientId=5? ✓
+    ├─ 2. CaseDocumentRepository.findById(5) → MySQL
+    │      ├─ Kiểm tra document.caseId = 1? ✓
+    │      └─ Kiểm tra lawyerId = 5? (chỉ lawyer được xóa) ✓
+    ├─ 3. CaseDocumentRepository.delete(doc) → MySQL DELETE
+    │      └─ Chỉ xóa metadata, file vẫn còn trong MinIO
+    ↓
+Response: { "code": 200, "message": "Xóa tài liệu thành công" }
+
+
+================================================================================
+8. LUỒNG CẬP NHẬT TIẾN ĐỘ
+================================================================================
+
+Frontend: POST /api/cases/1/progress
+Body: { "description": "Đã nộp đơn kiện", "status": "IN_TRIAL" }
+Headers: X-User-Id: 5, X-User-Role: LAWYER
+
+    ↓
+CaseController.updateProgress()
+    ├─ Kiểm tra role = LAWYER? ✓
+    ↓
+CaseService.updateProgress()
+    ├─ 1. CaseRepository.findById(1) → MySQL
+    │      └─ Kiểm tra lawyerId = 5? ✓
+    ├─ 2. Tạo CaseProgressUpdate:
+    │      {
+    │        caseId: 1,
+    │        description: "Đã nộp đơn kiện",
+    │        updateDate: now()
+    │      }
+    ├─ 3. CaseProgressUpdateRepository.save() → MySQL INSERT
+    ├─ 4. Update case.status = IN_TRIAL
+    ├─ 5. CaseRepository.save() → MySQL UPDATE
+    ↓
+Response: {
+  "id": 10,
+  "updateDescription": "Đã nộp đơn kiện",
+  "updateDate": "2026-01-04T10:30:00"
+}
+
+
+================================================================================
+9. LUỒNG XEM CHI TIẾT VỤ ÁN
+================================================================================
+
+Frontend: GET /api/cases/1
+Headers: X-User-Id: 5
+
+    ↓
+CaseController.getCaseById()
+    ↓
+CaseService.getCaseById()
+    ├─ 1. CaseRepository.findById(1) → MySQL
+    │      ├─ Lazy load: progressUpdates, documents
+    │      └─ Kiểm tra quyền: lawyerId=5 hoặc clientId=5? ✓
+    ├─ 2. UserClient.getUsersByIds([5, 10]) → User-Service
+    │      └─ Lấy tên lawyer & client
+    ├─ 3. Map Entity → CaseResponse DTO:
+    │      ├─ Chuyển progressUpdates → CaseUpdateResponse[]
+    │      └─ Chuyển documents → CaseDocumentResponse[]
+    ↓
+Response: {
+  "id": 1,
+  "title": "Vụ án A",
+  "lawyerName": "Nguyễn Văn A",
+  "clientName": "Trần Văn B",
+  "progressUpdates": [
+    { "id": 10, "description": "Đã nộp đơn kiện", "date": "..." }
+  ],
+  "documents": [
+    { "id": 5, "fileName": "hop-dong.pdf", "filePath": "abc-123" }
+  ]
+}
+
+
+================================================================================
+10. LUỒNG CẬP NHẬT VỤ ÁN
+================================================================================
+
+Frontend: PUT /api/cases/1
+Body: { "title": "Vụ án A (updated)", "description": "...", "clientId": 11 }
+Headers: X-User-Id: 5, X-User-Role: LAWYER
+
+    ↓
+CaseController.updateCase()
+    ├─ Kiểm tra role = LAWYER? ✓
+    ↓
+CaseService.updateCase()
+    ├─ 1. CaseRepository.findById(1) → MySQL
+    │      └─ Kiểm tra lawyerId = 5? ✓
+    ├─ 2. Update các field:
+    │      case.title = "Vụ án A (updated)"
+    │      case.clientId = 11
+    ├─ 3. CaseRepository.save() → MySQL UPDATE
+    ├─ 4. UserClient.getUsersByIds([5, 11]) → User-Service
+    ├─ 5. CaseProducer.sendCaseEvent({...eventType:"UPDATE"}) → Kafka
+    │      └─ Search-Service cập nhật Elasticsearch
+    ↓
+Response: CaseResponse với data mới
+
+
+================================================================================
+11. LUỒNG XÓA VỤ ÁN
+================================================================================
+
+Frontend: DELETE /api/cases/1
+Headers: X-User-Id: 5, X-User-Role: LAWYER
+
+    ↓
+CaseController.deleteCase()
+    ├─ Kiểm tra role = LAWYER? ✓
+    ↓
+CaseService.deleteCase()
+    ├─ 1. CaseRepository.findById(1) → MySQL
+    │      └─ Kiểm tra lawyerId = 5? ✓
+    ├─ 2. CaseRepository.delete(case) → MySQL DELETE
+    │      └─ Cascade delete: documents, progress_updates cũng bị xóa
+    ├─ 3. CaseProducer.sendCaseEvent({id:1, eventType:"DELETE"}) → Kafka
+    │      └─ Search-Service nhận event → Xóa khỏi Elasticsearch
+    ↓
+Response: { "code": 200, "message": "Xóa vụ án thành công" }
+
+
+================================================================================
+12. LUỒNG LỖI - KHÔNG CÓ QUYỀN
+================================================================================
+
+Frontend: GET /api/cases/1
+Headers: X-User-Id: 999, X-User-Role: CLIENT
+
+    ↓
+CaseController.getCaseById()
+    ↓
+CaseService.getCaseById()
+    ├─ 1. CaseRepository.findById(1) → MySQL
+    │      └─ Case: {lawyerId: 5, clientId: 10}
+    ├─ 2. Kiểm tra quyền:
+    │      userId=999 != lawyerId=5 ✗
+    │      userId=999 != clientId=10 ✗
+    │      → throw new AppException(ErrorType.FORBIDDEN, "Không có quyền")
+    ↓
+GlobalExceptionHandler.handleAppException()
+    ├─ Log lỗi
+    ├─ Build ApiResponse:
+    │   {
+    │     "code": 403,
+    │     "message": "Không có quyền",
+    │     "result": null
+    │   }
+    ↓
+Response: HTTP 403 Forbidden
+
+
+================================================================================
+13. LUỒNG LỖI - KHÔNG TÌM THẤY
+================================================================================
+
+Frontend: GET /api/cases/999
+Headers: X-User-Id: 5
+
+    ↓
+CaseService.getCaseById()
+    ├─ CaseRepository.findById(999) → MySQL
+    │      └─ Optional.empty()
+    │      → throw new AppException(ErrorType.NOT_FOUND, "Không tìm thấy vụ án #999")
+    ↓
+GlobalExceptionHandler.handleAppException()
+    ↓
+Response: {
+  "code": 404,
+  "message": "Không tìm thấy vụ án #999",
+  "result": null
+}
+
+
+================================================================================
+14. LUỒNG LỖI - USER-SERVICE DOWN
+================================================================================
+
+Frontend: POST /api/cases
+Body: { "title": "Vụ án A", "clientId": 10 }
+
+    ↓
+CaseService.createCase()
+    ├─ 1. CaseRepository.save() → MySQL ✓
+    ├─ 2. UserClient.getUsersByIds([5, 10])
+    │      └─ User-Service không phản hồi (timeout/down)
+    │      └─ Feign throw exception
+    │      └─ Bắt exception trong fetchUserNames()
+    │      └─ Log error: "KHÔNG LẤY ĐƯỢC TÊN TỪ USER-SERVICE"
+    │      └─ Trả về nameMap rỗng {}
+    ├─ 3. Map response:
+    │      lawyerName = nameMap.getOrDefault(5, "Không xác định")
+    │      clientName = nameMap.getOrDefault(10, "Không xác định")
+    ↓
+Response: {
+  "id": 1,
+  "title": "Vụ án A",
+  "lawyerName": "Không xác định",
+  "clientName": "Không xác định"
+}
+
+Lưu ý: Vụ án vẫn được tạo, chỉ không có tên user
+
+
+================================================================================
+15. LUỒNG LỖI - FILE-SERVICE LỖI KHI UPLOAD
+================================================================================
+
+Frontend: POST /api/cases/1/documents
+Body: file (hop-dong.pdf)
+
+    ↓
+CaseService.uploadCaseDocument()
+    ├─ 1. Case tồn tại ✓
+    ├─ 2. FileClient.uploadFileDirectly()
+    │      ├─ Gửi GenerateUploadUrlRequest → File-Service
+    │      ├─ File-Service trả về: {success: false, errorMessage: "File quá lớn"}
+    │      └─ throw new RuntimeException("Không lấy được link upload: File quá lớn")
+    ↓
+GlobalExceptionHandler.handleGeneralException()
+    ↓
+Response: {
+  "code": 500,
+  "message": "Lỗi hệ thống: Không lấy được link upload: File quá lớn",
+  "result": null
+}
+
+
+================================================================================
+16. LUỒNG KAFKA EVENT FLOW (BACKGROUND)
+================================================================================
+
+CaseService.createCase() hoặc updateCase() hoặc deleteCase()
+    ↓
+syncToSearch() / caseProducer.sendCaseEvent()
+    ├─ 1. Tạo CaseEvent:
+    │   {
+    │     "eventType": "CREATE",
+    │     "id": 1,
+    │     "title": "Vụ án A",
+    │     "lawyerName": "Nguyễn Văn A",
+    │     "clientName": "Trần Văn B",
+    │     "status": "IN_PROGRESS",
+    │     "createdAt": "2026-01-04T10:00:00"
+    │   }
+    ├─ 2. ObjectMapper.writeValueAsString() → JSON string
+    ├─ 3. KafkaTemplate.send("case-sync-topic", caseId, jsonString)
+    ↓
+Kafka Broker lưu message vào topic "case-sync-topic"
+    ↓
+Search-Service (Consumer) đang lắng nghe topic này:
+    ├─ Nhận message
+    ├─ Parse JSON → CaseEvent object
+    ├─ Kiểm tra eventType:
+    │   ├─ "CREATE" → Thêm document vào Elasticsearch
+    │   ├─ "UPDATE" → Cập nhật document
+    │   └─ "DELETE" → Xóa document
+    ↓
+Elasticsearch được đồng bộ
+
+Lưu ý: Quá trình này bất đồng bộ, Case-Service không chờ
+
+
+================================================================================
+17. LUỒNG FEIGN CONFIG FORWARD HEADERS
+================================================================================
+
+Client → API Gateway → Case-Service
+Headers: {
+  Authorization: "Bearer eyJhbGc...",
+  X-User-Id: "5",
+  X-User-Role: "LAWYER"
+}
+
+Case-Service nhận request:
+    ↓
+CaseService.createCase() cần gọi User-Service:
+    ↓
+UserClient.getUsersByIds([5, 10])
+    ↓
+FeignConfig.requestInterceptor() tự động chạy:
+    ├─ 1. Lấy HttpServletRequest hiện tại từ RequestContextHolder
+    ├─ 2. Đọc headers:
+    │      Authorization = "Bearer eyJhbGc..."
+    │      X-User-Id = "5"
+    │      X-User-Role = "LAWYER"
+    ├─ 3. Gắn vào Feign request template:
+    │      template.header("Authorization", "Bearer eyJhbGc...")
+    │      template.header("X-User-Id", "5")
+    │      template.header("X-User-Role", "LAWYER")
+    ↓
+Feign gửi request đến User-Service:
+GET http://user-service/api/users/internal/ids?ids=5,10
+Headers: {
+  Authorization: "Bearer eyJhbGc...",
+  X-User-Id: "5",
+  X-User-Role: "LAWYER"
+}
+
+User-Service nhận được headers → Biết ai đang gọi → Cho phép truy cập
+
+
+================================================================================
+                              HẾT
+================================================================================
+oke trên là luồng cũ , giờ tôi muốn bạn viết lại luồng mới( theo form như trên) theo code mới để tôi copy paste vào word để ôn 

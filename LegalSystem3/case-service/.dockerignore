@@ -1,0 +1,28 @@
+# Gradle
+.gradle
+build
+bin
+out
+
+# IDE
+.idea
+.vscode
+*.iml
+*.iws
+*.ipr
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Git
+.git
+.gitignore
+
+# Logs
+logs
+*.log
+
+# Other
+node_modules
+target

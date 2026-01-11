@@ -1,0 +1,17 @@
+1. Client gửi request
+   ↓
+2. JwtAuthenticationFilter (filter/) - Xác thực token
+   ↓
+3. CaseController (controller/) - Nhận request
+   ↓
+4. CaseService (service/) - Xử lý logic
+   ├→ UserClient (client/) - Lấy thông tin user
+   ├→ FileClient (client/) - Upload/download file
+   ├→ CaseRepository (repository/) - Truy vấn DB
+   └→ CaseProducer - Gửi event Kafka
+   ↓
+5. Trả về CaseResponse (dto/)
+   ↓
+6. GlobalExceptionHandler (exception/) - Bắt lỗi nếu có
+   ↓
+7. Response về client
